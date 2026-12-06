@@ -1,561 +1,740 @@
-/*
- * AERO: a Frutiger Aero pocket synth for the M-VAVE FM-1, on the Dinghy platform.
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* AZU-SYNTH 0.1 - a playful FM-1 instrument built on Dinghy.
+ * Based on the original Dinghy firmware. Only this file is changed.
  *
- * Sound: glassy 2-operator FM (bells, marimbas, water drops, airy pads), a soft
- * tone filter per voice, stereo chorus and a damped "lagoon" reverb on the bus.
- * Look: sky-blue gradient, glossy aqua capsules, green glass sliders, bubbles.
- * Extras: SPARKLE arpeggiator (ARP button), vibrato on the mod wheel (CC 1).
+ * Sound:
+ *   4 voices, sine / triangle / square / saw waves
+ *   simple per-voice low-pass tone control
+ *   adjustable release, vibrato depth and waveform
  *
- * Integers only (no float, no 64-bit division, no variable modulo). The voices and
- * effects live in the audio interrupt; the main loop talks to them through a ring
- * of events and a few volatile bytes. Every global here starts with fa_ / FA_ to
- * stay clear of the platform's names.
- */
-#include "platform.c"
+ * Controls on the keyboard page:
+ *   KNOB 1  TONE       low-pass brightness
+ *   KNOB 2  DECAY      note release
+ *   KNOB 3  VIBRATO    mod-wheel depth
+ *   KNOB 4  WAVE       sine / triangle / square / saw
+ *
+ * System controls, MIDI, transport, backup and VIBE LINK are retained.
+ *
+ * Rules of the road (the chip has no FPU and no libgcc): integers only,
+ * no float, no 64-bit division.
+ * tests/host.c runs this file on a computer: the screen as a PNG, the sound as a WAV.
+ * What platform.c and the kit offer: docs/API.md. The chip's rules: docs/RULES.md. */
 #include <stdint.h>
+static void app_idle(void);
+static void clock_rt(uint32_t st);
+#define LCD_IDLE app_idle
+#define MIDI_RT_HOOK(st) clock_rt(st)
+#define LCD_MIRROR 1
+#include "platform.c"
+#if BOARD_SMK37
+#include "smk_wheel.h"
+#endif
 
-#define FA_NV    6                     /* voices: lower it if the sound crackles */
-#define FA_NP    8                     /* presets */
-#define FA_BLK   8                     /* control rate: every 8 frames */
-#define FA_MAXN  256                   /* frames per audio call */
+/* ---- sound */
+#define NV 4u
+static struct {
+    volatile uint32_t inc;
+    volatile int32_t gate;
+    int32_t amp;
+    int32_t filt;
+    uint32_t ph, age;
+    uint8_t note;
+} voice[NV];
 
-/* ---------- tables (computed offline) ---------- */
-static const uint32_t FA_NOTE_INC[12] = {          /* notes 120..131; lower octaves shift */
-    815363807u, 863847862u, 915214929u, 969636441u, 1027294024u, 1088380105u,
-    1153098554u, 1221665363u, 1294309365u, 1371273005u, 1452813141u, 1539201906u };
-static const uint32_t FA_RATE[16] = {              /* envelope one-pole per block, Q24, 1 ms .. 4 s */
-    2783395, 1454770, 743876, 376155, 201677, 101143, 50648, 30407,
-    19011, 12170, 7607, 4682, 3043, 1902, 1171, 761 };
-static const uint16_t FA_RATIO[16] = {             /* modulator ratio, Q8 */
-    128, 256, 384, 512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048,
-    362, 707, 804, 1329 };
-static const char *const FA_RATIO_NAME[16] = {
-    "0.5","1","1.5","2","2.5","3","3.5","4","5","6","7","8",
-    "1.41","2.76","3.14","5.19" };
-static const uint16_t FA_LPA[16] = {               /* tone filter, 1.2 kHz .. 18 kHz */
-    5150, 6068, 7129, 8343, 9723, 11273, 12994, 14874,
-    16893, 19014, 21185, 23339, 25398, 27282, 28916, 30246 };
-static const uint16_t FA_ARP_MS[16] = {            /* 16th note at 60, 70 .. 210 BPM */
-    250, 214, 188, 167, 150, 136, 125, 115, 107, 100, 94, 88, 83, 79, 75, 71 };
-static const uint16_t FA_BDEC[4] = { 28000, 30800, 31900, 32400 };   /* blip decay per block */
+static volatile int32_t wheel_q12;
+static volatile uint32_t click_on;
+static uint32_t click_left, click_wait, click_inc, click_ph, vib_ph;
 
-/* ---------- presets ---------- */
-typedef struct {
-    const char *name;
-    uint8_t rm;                  /* default modulator ratio index */
-    uint8_t idx;                 /* FM depth, Q4 radians (16 = 1 rad) */
-    uint8_t md;                  /* FM depth envelope decay, time index 0..15 */
-    uint8_t det;                 /* second carrier detune, 0 = off */
-    uint8_t a, d, r;             /* envelope time indices 0..15 */
-    uint8_t sus;                 /* sustain 0..127 (0 = pluck) */
-    int8_t  blip;                /* pitch bend at note start, -127..127 (negative = swoops up) */
-    uint8_t bd;                  /* blip decay 0..3 (slow to fast = 3..0) */
-    uint8_t vib;                 /* vibrato 0..127 */
-    uint8_t lvl;                 /* level, 128 = 1.0 */
-    uint8_t bri, spc, cho;       /* knob defaults */
-} FaPreset;
+/* Parameters are also stored in flash in the settings structure below. */
+static volatile uint8_t tone = 220;       /* 0 = darker, 255 = brighter */
+static volatile uint8_t decay = 90;       /* 0 = short release, 255 = long release */
+static volatile uint8_t vibrato = 96;     /* depth applied to MIDI mod wheel */
+static volatile uint8_t color = 0;        /* 0 sine, 1 triangle, 2 square, 3 saw */
 
-static const FaPreset FA_PRESET[FA_NP] = {
- /* name      rm idx md det  a  d  r sus blip bd vib lvl bri spc cho */
- {"AQUA",      3, 14, 11, 10, 9, 12,12, 90,   0, 0, 14,37, 64, 70, 80},
- {"BUBBLE",    7, 40,  4,  0, 0,  6, 7,  0, -90, 1,  0,122, 64, 55, 40},
- {"SKY",       1, 10, 12, 14,11, 13,13,100,   0, 0, 40,40, 56, 90, 90},
- {"GLASS",     6, 34, 11,  0, 0, 13,13,  0,   0, 0,  8,39, 64, 80, 45},
- {"DROPLET",   1, 28,  3,  0, 0,  4, 9,  0, -127, 2,  0,120, 60,100, 30},
- {"VISTA",     3, 24, 10,  4, 3, 12,13, 60,   0, 0, 10,45, 70, 95, 70},
- {"LAGOON",   12, 30,  9,  3, 0, 11, 8, 30,   0, 0, 18,51, 58, 60, 85},
- {"BREEZE",    1, 18,  8,  6, 4, 10, 9,110,   0, 0, 60,35, 62, 70, 90},
+static int32_t sine(uint32_t ph)
+{
+    int32_t x = (int32_t)ph >> 16, ax = x < 0 ? -x : x, y, ay;
+    y = (x * (32768 - ax)) >> 13;
+    ay = y < 0 ? -y : y;
+    y += ((((y * ay) >> 15) - y) * 7373) >> 15;
+    return y > 32767 ? 32767 : y < -32767 ? -32767 : y;
+}
+
+/* Four inexpensive oscillator shapes, all in signed Q15. */
+static int32_t wave_sample(uint32_t ph, uint32_t shape)
+{
+    uint32_t x;
+    switch (shape & 3u) {
+    case 0:
+        return sine(ph);
+    case 1:                         /* triangle */
+        x = ph >> 16;
+        return x < 32768u
+            ? -32767 + (int32_t)(x * 2u)
+            : 98303 - (int32_t)(x * 2u);
+    case 2:                         /* square */
+        return (ph & 0x80000000u) ? -32767 : 32767;
+    default:                        /* saw */
+        return (int32_t)(ph >> 16) - 32768;
+    }
+}
+
+/* 24 times a quarter while the transport runs. */
+static void app_tick(uint32_t tick, uint32_t ofs)
+{
+    if (tick % 24u || !click_on) return;
+    click_wait = ofs;
+    click_left = 265;
+    click_ph = 0;
+    click_inc = tick % 96u ? 155826907u : 233740360u;
+}
+#define CLOCK_TICK(tick, ofs) app_tick(tick, ofs)
+#include "kit_clock.h"
+
+static void play(uint32_t note, uint32_t vel);
+static void stop(uint32_t note);
+static void all_off(void);
+#define MIDI_NOTE(on, note, vel) ((on) ? play(note, vel) : stop(note))
+#define MIDI_PANIC() all_off()
+#include "kit_midi.h"
+
+static void app_audio(int32_t *out, uint32_t n)
+{
+    uint32_t v, i, scale;
+    int32_t pitch, vol;
+    clock_audio(n);
+    pitch = bend_q12() + wheel_q12;
+    vib_ph += 137130000u;
+    pitch += ((((sine(vib_ph) * (int32_t)midi_mod) >> 11) * (int32_t)vibrato) >> 8);
+    scale = pitch_q16(pitch);
+    vol = midi_vol_q15();
+
+    for (v = 0; v < NV; v++) {
+        uint32_t ph = voice[v].ph;
+        uint32_t step = (uint32_t)(((uint64_t)voice[v].inc * scale) >> 16);
+        int32_t amp = voice[v].amp, g = voice[v].gate;
+        int32_t filt = voice[v].filt;
+
+        if (!amp && !g) {
+            voice[v].filt = 0;
+            continue;
+        }
+
+        for (i = 0; i < n; i++) {
+            int32_t s;
+            if (amp < g) {
+                amp += 48;
+                if (amp > g) amp = g;
+            } else if (amp > g) {
+                int32_t release = 2 + ((int32_t)decay * 28 >> 8);
+                amp -= release;
+                if (amp < g) amp = g;
+            }
+
+            ph += step;
+            s = (wave_sample(ph, color) * amp) >> 15;
+
+            /* One-pole low-pass: tone controls how quickly it follows the source. */
+            filt += ((s - filt) * (8 + ((int32_t)tone * 247 >> 8))) >> 8;
+            s = (filt * vol) >> 15;
+
+            out[2u * i] += s;
+            out[2u * i + 1u] += s;
+        }
+
+        voice[v].ph = ph;
+        voice[v].amp = amp;
+        voice[v].filt = filt;
+    }
+
+    for (i = 0; i < n && click_left; i++) {
+        int32_t s;
+        if (click_wait) {
+            click_wait--;
+            continue;
+        }
+        click_ph += click_inc;
+        s = sine(click_ph) * (int32_t)click_left / 1060;
+        out[2u * i] += s;
+        out[2u * i + 1u] += s;
+        click_left--;
+    }
+}
+
+/* ---- notes */
+static const uint32_t INC_C9[12] = {
+    815363807u, 863847862u, 915214929u, 969636441u,
+    1027294024u, 1088380105u, 1153098554u, 1221665363u,
+    1294309365u, 1371273005u, 1452813141u, 1539201906u
 };
+static uint32_t ages, last_note = 255;
 
-/* ---------- editable parameters, saved per preset ---------- */
-enum { FA_P_BRI, FA_P_SPC, FA_P_CHO, FA_P_REL, FA_P_RATIO, FA_NPAR };
-typedef struct {
-    uint32_t magic;
-    uint8_t  preset, oct, arp_on, arp_rate;
-    uint8_t  p[FA_NP][FA_NPAR];
-} FaSettings;
-#define FA_MAGIC 0x41455231u                       /* "AER1" */
-static FaSettings fa_set;
-
-static void fa_params_default(int i)
+static void play(uint32_t note, uint32_t vel)
 {
-    fa_set.p[i][FA_P_BRI]   = FA_PRESET[i].bri;
-    fa_set.p[i][FA_P_SPC]   = FA_PRESET[i].spc;
-    fa_set.p[i][FA_P_CHO]   = FA_PRESET[i].cho;
-    fa_set.p[i][FA_P_REL]   = 64;
-    fa_set.p[i][FA_P_RATIO] = FA_PRESET[i].rm;
-}
-static void fa_settings_defaults(void)
-{
-    fa_set.magic = FA_MAGIC; fa_set.preset = 0; fa_set.oct = 2;
-    fa_set.arp_on = 0; fa_set.arp_rate = 6;
-    for (int i = 0; i < FA_NP; i++) fa_params_default(i);
-}
+    uint32_t v, pick = 0, best = 0xFFFFFFFFu;
+    if (note > 127u || !vel) return;
 
-/* ---------- shared with the audio interrupt ---------- */
-typedef struct { uint8_t type, note, vel, src; } FaEv;     /* 1 on, 2 off, 3 all off */
-static FaEv fa_q[32];
-static volatile uint8_t fa_qh, fa_qt;
-static volatile uint8_t fa_active;                          /* voices sounding (set by the ISR) */
-static volatile uint8_t fa_cur;                             /* current preset */
-static volatile uint8_t fa_cp[FA_NPAR];                     /* live knob values */
-static volatile uint8_t fa_mw;                              /* mod wheel, 0..127 */
-
-static void fa_push(uint8_t type, uint8_t note, uint8_t vel, uint8_t src)
-{
-    uint8_t h = fa_qh, n = (uint8_t)((h + 1) & 31);
-    if (n == fa_qt) return;
-    fa_q[h].type = type; fa_q[h].note = note; fa_q[h].vel = vel; fa_q[h].src = src;
-    fa_qh = n;
-}
-
-/* ---------- DSP helpers ---------- */
-static inline int32_t fa_clamp(int32_t v, int32_t lo, int32_t hi)
-{ return v < lo ? lo : (v > hi ? hi : v); }
-
-static inline int32_t fa_sin(uint32_t ph)           /* Q15 sine of a 32-bit phase */
-{
-    int32_t u = (int32_t)ph >> 16;
-    int32_t au = u < 0 ? -u : u;
-    int32_t y = (u * (32768 - au)) >> 13;
-    if (y > 32767) y = 32767;
-    if (y < -32767) y = -32767;
-    int32_t ay = y < 0 ? -y : y;
-    y += (7373 * (((y * ay) >> 15) - y)) >> 15;
-    return y;
-}
-
-#define FA_PHI_K 1304                               /* Q4 radians -> phase units per Q15 sample */
-
-typedef struct {
-    uint32_t phM, phA, phB, incA, incB;
-    int32_t  env, me, pe, ag, lp;                   /* amp env Q24, depth env Q24, blip Q15, amp Q23, tone */
-    uint8_t  state, src, note, vel;                 /* state: 0 idle, 1 attack, 2 decay/sustain, 3 release */
-    uint32_t age;
-} FaVoice;
-static FaVoice fa_v[FA_NV];
-static uint32_t fa_clock, fa_lfo_ph, fa_cho_ph;
-
-static uint32_t fa_note_inc(int note)
-{
-    note = fa_clamp(note, 12, 131);
-    return FA_NOTE_INC[note % 12] >> (10 - note / 12);
-}
-
-static void fa_voice_on(uint8_t note, uint8_t vel, uint8_t src)
-{
-    int k = -1;
-    for (int i = 0; i < FA_NV; i++) if (fa_v[i].state == 0) { k = i; break; }
-    if (k < 0) {
-        int32_t best = 0x7FFFFFFF;
-        for (int i = 0; i < FA_NV; i++)
-            if (fa_v[i].state == 3 && fa_v[i].env < best) { best = fa_v[i].env; k = i; }
-        if (k < 0) {
-            uint32_t oldest = 0xFFFFFFFFu;
-            for (int i = 0; i < FA_NV; i++) if (fa_v[i].age < oldest) { oldest = fa_v[i].age; k = i; }
+    for (v = 0; v < NV; v++) {
+        uint32_t score = voice[v].note == note && voice[v].gate ? 0u
+                       : voice[v].gate ? 0x80000000u + voice[v].age
+                       : (uint32_t)voice[v].amp + 1u;
+        if (score < best) {
+            best = score;
+            pick = v;
         }
     }
-    const FaPreset *P = &FA_PRESET[fa_cur];
-    FaVoice *v = &fa_v[k];
-    uint32_t inc = fa_note_inc(note);
-    uint32_t d = (inc >> 12) * P->det;
-    v->incA = inc - d; v->incB = inc + d;
-    v->phM = 0; v->phA = 0; v->phB = 0x10000000u;
-    v->env = 0; v->me = 1 << 24; v->state = 1;
-    v->pe = 32767; v->lp = 0; v->ag = 0;
-    v->src = src; v->note = note; v->vel = vel; v->age = ++fa_clock;
+
+    voice[pick].note = (uint8_t)note;
+    voice[pick].age = ++ages;
+    voice[pick].inc = INC_C9[note % 12u] >> (10u - note / 12u);
+    voice[pick].gate = (int32_t)(vel * 90u);
+    last_note = note;
 }
 
-static void fa_voice_off(uint8_t src)
+static void stop(uint32_t note)
 {
-    for (int i = 0; i < FA_NV; i++)
-        if (fa_v[i].state && fa_v[i].state < 3 && fa_v[i].src == src) fa_v[i].state = 3;
+    uint32_t v;
+    for (v = 0; v < NV; v++)
+        if (voice[v].note == note)
+            voice[v].gate = 0;
 }
 
-static void fa_drain(void)
+static void all_off(void)
 {
-    while (fa_qt != fa_qh) {
-        FaEv e = fa_q[fa_qt];
-        fa_qt = (uint8_t)((fa_qt + 1) & 31);
-        if (e.type == 1) fa_voice_on(e.note, e.vel, e.src);
-        else if (e.type == 2) fa_voice_off(e.src);
-        else for (int i = 0; i < FA_NV; i++) if (fa_v[i].state) fa_v[i].state = 3;
+    uint32_t v;
+    for (v = 0; v < NV; v++)
+        voice[v].gate = 0;
+}
+
+static int quiet(void)
+{
+    uint32_t v;
+    for (v = 0; v < NV; v++)
+        if (voice[v].gate || voice[v].amp) return 0;
+    return 1;
+}
+
+#include "kit_link.h"
+#include "kit_mirror.h"
+#define BACKUP_STOP() (all_off(), clock_stop())
+#include "kit_backup.h"
+
+/* ---- persistent settings */
+#define SET_VER 3u
+static struct {
+    uint8_t oct, ch, ver, sync_int, tempo, click, link, pad;
+    uint8_t tone, decay, vibrato, color;
+} set = {0, 0, SET_VER, 0, 120, 0, 0, 0, 220, 90, 96, 0};
+
+static void set_check(void)
+{
+    if ((int8_t)set.oct < -2 || (int8_t)set.oct > 2) set.oct = 0;
+    if (set.ch > 16u) set.ch = 0;
+    if (set.tempo < 40u || set.tempo > 240u) set.tempo = 120;
+    set.sync_int &= 1u;
+    set.click &= 1u;
+    if (set.link > 1u) set.link = 0;
+    if (set.color > 3u) set.color = 0;
+}
+
+static void set_load(void)
+{
+    if (settings_load(&set, sizeof set) || set.ver != SET_VER) {
+        struct { uint8_t oct, ch; } old;
+        uint8_t oct = 0, ch = 0;
+        if (!settings_load(&old, sizeof old)) {
+            oct = old.oct;
+            ch = old.ch;
+        }
+        set.oct = oct;
+        set.ch = ch;
+        set.ver = SET_VER;
+        set.sync_int = 0;
+        set.tempo = 120;
+        set.click = 0;
+        set.link = 0;
+        set.tone = 220;
+        set.decay = 90;
+        set.vibrato = 96;
+        set.color = 0;
     }
+
+    set_check();
+    tone = set.tone;
+    decay = set.decay;
+    vibrato = set.vibrato;
+    color = set.color;
 }
 
-/* ---------- effects: chorus + damped reverb ---------- */
-#define FA_CHO_N 1024
-#define FA_COMB_MAX 1536
-#define FA_AP_MAX 400
-static int16_t fa_cbuf[FA_CHO_N] __attribute__((section(".pool")));
-static int16_t fa_comb[4][FA_COMB_MAX] __attribute__((section(".pool")));
-static int16_t fa_ap[2][FA_AP_MAX] __attribute__((section(".pool")));
-static const uint16_t FA_COMB_LEN[4] = { 1031, 1153, 1307, 1427 };
-static const uint16_t FA_AP_LEN[2] = { 225, 337 };
-static uint32_t fa_cw;
-static uint16_t fa_ci[4], fa_ai[2];
-static int32_t fa_clp[4];
-static int32_t fa_mono[FA_MAXN];
+/* ---- screen */
+#define C_BG RGB(43, 76, 72)
+#define C_ACC RGB(255, 190, 202)
+#define C_KEY RGB(244, 230, 202)
+#define C_OFF RGB(155, 190, 178)
+#define C_TXT RGB(255, 244, 218)
+#define C_DARK RGB(34, 57, 55)
+#define KEY0 53u
 
-#define FA_RV_FB   28000                            /* reverb feedback, Q15 (about 1.3 s) */
-#define FA_RV_DAMP 11000                            /* damping filter, Q15 */
-
-static inline int16_t fa_s16(int32_t v) { return (int16_t)fa_clamp(v, -32767, 32767); }
-
-/* ---------- the audio interrupt ---------- */
-static void fa_render(int32_t *out, uint32_t n)
+static int black(uint32_t note)
 {
-    if (n > FA_MAXN) n = FA_MAXN;
-    fa_drain();
-    const FaPreset *P = &FA_PRESET[fa_cur];
-    int32_t kBri = fa_cp[FA_P_BRI], kSpc = fa_cp[FA_P_SPC], kCho = fa_cp[FA_P_CHO];
-    int32_t kRel = fa_cp[FA_P_REL];
-    uint32_t rm = FA_RATIO[fa_cp[FA_P_RATIO] & 15];
+    return (0x54Au >> (note % 12u)) & 1u;
+}
 
-    int rsh = fa_clamp((kRel - 64) >> 4, -4, 3);
-    uint32_t rA = FA_RATE[P->a], rD = FA_RATE[fa_clamp(P->d + rsh, 0, 15)];
-    uint32_t rR = FA_RATE[fa_clamp(P->r + rsh, 0, 15)], rM = FA_RATE[fa_clamp(P->md + (rsh >> 1), 0, 15)];
-    int32_t sus = (int32_t)P->sus << 24 >> 7;
-    int32_t idxe = (P->idx * kBri) >> 6;
-    int32_t lpa = FA_LPA[kBri >> 3];
-    int32_t blipv = P->blip * 16;
-    int32_t vibd = (P->vib + fa_mw) * 2;
-    uint32_t bdec = FA_BDEC[P->bd & 3];
-    int det = P->det != 0;
+static char *put(char *p, const char *a)
+{
+    while (*a) *p++ = *a++;
+    *p = 0;
+    return p;
+}
 
-    for (uint32_t i = 0; i < n; i++) fa_mono[i] = 0;
+static char *put_u(char *p, uint32_t v)
+{
+    char b[10];
+    uint32_t n = 0;
+    do {
+        b[n++] = (char)('0' + v % 10u);
+        v /= 10u;
+    } while (v);
+    while (n) *p++ = b[--n];
+    *p = 0;
+    return p;
+}
 
-    int act = 0;
-    for (int vi = 0; vi < FA_NV; vi++) {
-        FaVoice *v = &fa_v[vi];
-        if (!v->state) continue;
-        act++;
-        int32_t velg = 9000 + v->vel * 110;
-        for (uint32_t b = 0; b < n; b += FA_BLK) {
-            /* ---- control rate ---- */
-            if (v->state == 1) {
-                v->env += (int32_t)(((int64_t)((3 << 23) - v->env) * rA) >> 24);
-                if (v->env >= (1 << 24)) { v->env = 1 << 24; v->state = 2; }
-            } else if (v->state == 2) {
-                int32_t tgt = sus ? sus : -(1 << 20);
-                v->env += (int32_t)(((int64_t)(tgt - v->env) * rD) >> 24);
-                if (v->env <= 0) { v->env = 0; v->state = 0; break; }
-            } else {
-                v->env += (int32_t)(((int64_t)(-(1 << 20) - v->env) * rR) >> 24);
-                if (v->env <= 0) { v->env = 0; v->state = 0; break; }
-            }
-            v->me += (int32_t)(((int64_t)(-(1 << 20) - v->me) * rM) >> 24);
-            if (v->me < 0) v->me = 0;
-            v->pe = (int32_t)(((int64_t)v->pe * bdec) >> 15);
+static char *put_bpm(char *p, uint32_t bpm10)
+{
+    p = put_u(p, bpm10 / 10u);
+    *p++ = '.';
+    *p++ = (char)('0' + bpm10 % 10u);
+    return put(p, " BPM");
+}
 
-            int32_t g = ((fa_sin(fa_lfo_ph) * vibd) >> 15) + ((v->pe * blipv) >> 15);
-            uint32_t iA = v->incA + (uint32_t)((int32_t)(v->incA >> 13) * g);
-            uint32_t iB = v->incB + (uint32_t)((int32_t)(v->incB >> 13) * g);
-            uint32_t iM = (uint32_t)(((uint64_t)iA * rm) >> 8);
-            int32_t me15 = v->me >> 9;                              /* 0..32768 */
-            int32_t kfac = 4096 + ((me15 * 3) >> 2);
-            uint32_t k = (uint32_t)((((idxe * kfac) >> 15) * FA_PHI_K) * 2);
-            int32_t e15 = v->env >> 9;
-            if (e15 > 32767) e15 = 32767;
-            int32_t tgt23 = ((((e15 * velg) >> 15) * P->lvl) >> 7) << 8;
-            int32_t step = (tgt23 - v->ag) >> 3;
+static const char *const WAVE_NAME[4] = {"SINE", "TRI", "SQUARE", "SAW"};
 
-            /* ---- audio rate ---- */
-            for (int j = 0; j < FA_BLK; j++) {
-                v->phM += iM; v->phA += iA; v->phB += iB;
-                uint32_t mo = (uint32_t)fa_sin(v->phM) * k;
-                int32_t s = fa_sin(v->phA + mo);
-                if (det) s = (s + fa_sin(v->phB + mo)) >> 1;
-                v->lp += ((s - v->lp) * lpa) >> 15;
-                v->ag += step;
-                fa_mono[b + j] += (v->lp * (v->ag >> 8)) >> 15;
-            }
+static void draw_head(void)
+{
+    lcd_fill(0, 0, 240, 240, C_BG);
+    lcd_fill(8, 8, 224, 2, C_ACC);
+    draw_text_box(0, 18, 240, &FONT_L, "AZU-SYNTH", C_TXT, 1);
+    draw_text_box(0, 52, 240, &FONT_S, "schoolyard sound lab", C_ACC, 1);
+    lcd_fill(8, 70, 224, 1, C_OFF);
+}
+
+static void draw_controls(void)
+{
+    char s[40], *p = s;
+    p = put(p, "TONE ");
+    p = put_u(p, tone);
+    p = put(p, "  DEC ");
+    p = put_u(p, decay);
+    p = put(p, "  VIB ");
+    p = put_u(p, vibrato);
+    p = put(p, "  ");
+    put(p, WAVE_NAME[color & 3u]);
+    draw_text_box(0, 74, 240, &FONT_S, s, C_TXT, 1);
+}
+
+static void draw_note(void)
+{
+    static const char *const NAME[12] = {
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+    };
+    char s[8] = "-";
+    if (last_note < 128u) {
+        char *p = put(s, NAME[last_note % 12u]);
+        if (last_note >= 12u)
+            *p++ = (char)('0' + last_note / 12u - 1u), *p = 0;
+    }
+    draw_text_box(0, 92, 240, &FONT_L, s, C_TXT, 1);
+}
+
+static void draw_keys(uint32_t lit)
+{
+    uint32_t k, w = 0;
+    cv_begin(240, 56, C_BG);
+
+    for (k = 0; k < 27u; k++) {
+        if (!black(KEY0 + k)) {
+            cv_rect(8 + (int32_t)w * 14, 0, 13, 56,
+                    lit >> k & 1u ? C_ACC : C_KEY);
+            w++;
         }
     }
-    fa_active = (uint8_t)act;
-    fa_lfo_ph += (uint32_t)4051488 * (n / FA_BLK);
 
-    /* ---- chorus + reverb, per frame ---- */
-    int32_t cg = kCho;                                              /* chorus mix, /256 */
-    int32_t sg = kSpc;                                              /* reverb mix, /128 */
-    for (uint32_t i = 0; i < n; i++) {
-        int32_t x = fa_clamp(fa_mono[i], -32767, 32767);
-        fa_cbuf[fa_cw & (FA_CHO_N - 1)] = (int16_t)x;
-        fa_cho_ph += 43826;
-        int32_t lf = (fa_sin(fa_cho_ph) * kCho) >> 8;               /* +-16k = +-64 samples, Q8 */
-        int32_t dl = (440 << 8) + lf, dr = (440 << 8) - lf;
-        int32_t il = dl >> 8, fl = dl & 255, ir = dr >> 8, fr = dr & 255;
-        int32_t l0 = fa_cbuf[(fa_cw - il) & (FA_CHO_N - 1)], l1 = fa_cbuf[(fa_cw - il - 1) & (FA_CHO_N - 1)];
-        int32_t r0 = fa_cbuf[(fa_cw - ir) & (FA_CHO_N - 1)], r1 = fa_cbuf[(fa_cw - ir - 1) & (FA_CHO_N - 1)];
-        fa_cw++;
-        int32_t tl = (l0 * (256 - fl) + l1 * fl) >> 8;
-        int32_t tr = (r0 * (256 - fr) + r1 * fr) >> 8;
-        int32_t yl = x + ((tl * cg) >> 8), yr = x + ((tr * cg) >> 8);
+    for (k = 0, w = 0; k < 27u; k++) {
+        if (black(KEY0 + k))
+            cv_rect(8 + (int32_t)w * 14 - 5, 0, 9, 34,
+                    lit >> k & 1u ? C_ACC : C_DARK);
+        else
+            w++;
+    }
 
-        /* reverb: four damped combs, then an allpass per side */
-        int32_t rin = (yl + yr) >> 3;
-        int32_t cs[4];
-        for (int c = 0; c < 4; c++) {
-            int32_t y = fa_comb[c][fa_ci[c]];
-            fa_clp[c] += ((y - fa_clp[c]) * FA_RV_DAMP + 16384) >> 15;
-            fa_comb[c][fa_ci[c]] = fa_s16(rin + ((fa_clp[c] * FA_RV_FB + 16384) >> 15));
-            if (++fa_ci[c] >= FA_COMB_LEN[c]) fa_ci[c] = 0;
-            cs[c] = y;
-        }
-        int32_t wl = (cs[0] + cs[1] + cs[2] + cs[3]) >> 1;
-        int32_t wr = (cs[0] - cs[1] + cs[2] - cs[3]) >> 1;
-        for (int a = 0; a < 2; a++) {
-            int32_t in = a ? wr : wl;
-            int32_t d = fa_ap[a][fa_ai[a]];
-            int32_t w = fa_clamp(in + (d >> 1), -32767, 32767);
-            fa_ap[a][fa_ai[a]] = (int16_t)w;
-            if (++fa_ai[a] >= FA_AP_LEN[a]) fa_ai[a] = 0;
-            int32_t o = d - (w >> 1);
-            if (a) wr = o; else wl = o;
-        }
-        yl += (wl * sg) >> 7;
-        yr += (wr * sg) >> 7;
-
-        /* soft limiter: 1.5x - 0.5x^3 */
-        yl = fa_clamp(yl, -32767, 32767); yr = fa_clamp(yr, -32767, 32767);
-        int32_t l2 = (yl * yl) >> 15, r2 = (yr * yr) >> 15;
-        out[2 * i]     += yl + (yl >> 1) - (((l2 * yl) >> 15) >> 1);
-        out[2 * i + 1] += yr + (yr >> 1) - (((r2 * yr) >> 15) >> 1);
-    }
-}
-static void app_audio(int32_t *out, uint32_t n) { fa_render(out, n); }
-
-/* ---------- screen: sky, glossy capsules, glass sliders, bubbles ---------- */
-#define FA_WHITE  RGB(255, 255, 255)
-#define FA_SHADOW RGB(0, 70, 120)
-#define FA_AQUA   RGB(0, 150, 200)
-#define FA_AQUA_L RGB(70, 205, 235)
-#define FA_TRACK  RGB(10, 80, 140)
-#define FA_GREEN  RGB(70, 205, 60)
-#define FA_GREEN_L RGB(150, 250, 110)
-#define FA_RING   RGB(235, 250, 255)
-enum { FA_D_HEAD = 1, FA_D_BAR1 = 2, FA_D_BAR2 = 4, FA_D_FOOT = 8, FA_D_ALL = 15 };
-static uint8_t fa_dirty = FA_D_ALL;
-static const char *const FA_PAR_NAME[4] = { "BRIGHT", "SPACE", "CHORUS", "RELEASE" };
-
-static void fa_put_num(char *d, int v)
-{
-    char t[6]; int n = 0;
-    if (v < 0) { *d++ = '-'; v = -v; }
-    do { t[n++] = (char)('0' + v % 10); v /= 10; } while (v && n < 5);
-    while (n) *d++ = t[--n];
-    *d = 0;
-}
-static uint16_t fa_sky(int y)
-{
-    int t = (y * 17) >> 4; if (t > 255) t = 255;
-    return RGB(30 + ((110 * t) >> 8), 140 + ((85 * t) >> 8), 225 + ((10 * t) >> 8));
-}
-static void fa_bg(int y0, int h)
-{
-    cv_begin(240, h, C_BLACK);
-    for (int y = 0; y < h; y += 4) cv_rect(0, y, 240, 4, fa_sky(y0 + y));
-}
-static void fa_bubble(int cx, int cy, int r)
-{
-    for (int dy = -r; dy <= r; dy++) {
-        int w = 0;
-        while ((w + 1) * (w + 1) <= r * r - dy * dy) w++;
-        if (dy == -r || dy == r) cv_rect(cx - w, cy + dy, 2 * w + 1, 1, FA_RING);
-        else { cv_rect(cx - w, cy + dy, 2, 1, FA_RING); cv_rect(cx + w - 1, cy + dy, 2, 1, FA_RING); }
-    }
-    cv_rect(cx - r / 2, cy - r / 2, 2, 2, FA_WHITE);
-}
-#define fa_text(x, y, f, s, c) do { cv_text((x) + 1, (y) + 1, f, s, FA_SHADOW); cv_text((x), (y), f, s, c); } while (0)
-static void fa_slider(int y, int slot)
-{
-    char b[8];
-    int val = fa_set.p[fa_set.preset][slot];
-    fa_text(10, y, &FONT_S, FA_PAR_NAME[slot], FA_WHITE);
-    fa_put_num(b, val);
-    fa_text(196, y, &FONT_S, b, FA_WHITE);
-    int fw = (val * 220) / 127;
-    cv_rect(9, y + 17, 222, 14, FA_RING);                       /* glass rim */
-    cv_rect(10, y + 18, 220, 12, FA_TRACK);
-    if (fw > 0) {
-        cv_rect(10, y + 18, fw, 6, FA_GREEN_L);
-        cv_rect(10, y + 24, fw, 6, FA_GREEN);
-        if (fw > 8) cv_rect(13, y + 19, fw - 6, 2, FA_WHITE);  /* gloss */
-    }
-}
-static void fa_draw(void)
-{
-    char b[24]; int x;
-    if (fa_dirty & FA_D_HEAD) {
-        fa_bg(0, 56);
-        cv_rect(6, 8, 228, 42, FA_RING);
-        cv_rect(7, 9, 226, 40, FA_AQUA);
-        cv_rect(7, 9, 226, 18, FA_AQUA_L);                      /* gloss on the upper half */
-        cv_rect(12, 11, 216, 2, FA_WHITE);
-        fa_put_num(b, fa_set.preset + 1);
-        fa_text(16, 18, &FONT_L, b, FA_WHITE);
-        fa_text(52, 18, &FONT_L, FA_PRESET[fa_set.preset].name, FA_WHITE);
-        fa_bubble(214, 26, 9); fa_bubble(196, 38, 4);
-        cv_blit(0, 0);
-    }
-    if (fa_dirty & FA_D_BAR1) {
-        fa_bg(56, 64);
-        fa_slider(2, FA_P_BRI); fa_slider(32, FA_P_SPC);
-        cv_blit(0, 56);
-    }
-    if (fa_dirty & FA_D_BAR2) {
-        fa_bg(120, 64);
-        fa_slider(2, FA_P_CHO); fa_slider(32, FA_P_REL);
-        cv_blit(0, 120);
-    }
-    if (fa_dirty & FA_D_FOOT) {
-        fa_bg(184, 56);
-        x = cv_text(10, 8, &FONT_S, "RATIO ", FA_WHITE);
-        fa_text(x, 8, &FONT_S, FA_RATIO_NAME[fa_set.p[fa_set.preset][FA_P_RATIO] & 15], FA_GREEN_L);
-        x = cv_text(120, 8, &FONT_S, "OCT ", FA_WHITE);
-        fa_put_num(b, (int)fa_set.oct - 2);
-        fa_text(x, 8, &FONT_S, b, FA_GREEN_L);
-        x = cv_text(10, 32, &FONT_S, "SPARKLE ", FA_WHITE);
-        if (fa_set.arp_on) {
-            fa_put_num(b, 60 + 10 * fa_set.arp_rate);
-            fa_text(x, 32, &FONT_S, b, FA_GREEN_L);
-        } else fa_text(x, 32, &FONT_S, "OFF", FA_RING);
-        fa_bubble(214, 34, 8); fa_bubble(228, 20, 4);
-        cv_blit(0, 184);
-    }
-    fa_dirty = 0;
+    cv_blit(0, 146);
 }
 
-/* ---------- control ---------- */
-static void fa_apply(void)
+static void draw_status(int32_t oct, uint32_t ch)
 {
-    for (int i = 0; i < FA_NPAR; i++) fa_cp[i] = fa_set.p[fa_set.preset][i];
-    fa_cur = fa_set.preset;
+    char s[24], *p = put(s, "OCT ");
+    *p++ = oct < 0 ? '-' : '+';
+    *p++ = (char)('0' + (oct < 0 ? -oct : oct));
+    p = put(p, "  MIDI ");
+    if (ch) {
+        p = put(p, "CH ");
+        put_u(p, ch);
+    } else {
+        put(p, "OMNI");
+    }
+    draw_text_box(0, 212, 240, &FONT_S, s, C_OFF, 1);
 }
 
-#define FA_ARP_SRC 200
+static void draw_midi(uint32_t src, uint32_t bpm10, uint32_t ext, uint32_t run)
+{
+    char s[40], *p = s;
+    *p = 0;
+    if (src) p = put(p, src == 2u ? "TRS IN  " : "USB IN  ");
+    p = put(p, ext ? "SYNC " : run ? "PLAY " : "");
+    put_bpm(p, ext ? (bpm10 + 5u) / 10u * 10u : bpm10);
+    draw_text_box(0, 128, 240, &FONT_S, s, run ? C_TXT : C_OFF, 1);
+}
+
+static void draw_global(void)
+{
+    char s[40], *p;
+    lcd_fill(0, 82, 240, 130, C_BG);
+    draw_text_box(0, 82, 240, &FONT_S, "GLOBAL", C_ACC, 1);
+
+    p = put(s, "K1 MIDI CH   ");
+    if (set.ch) put_u(p, set.ch);
+    else put(p, "OMNI");
+    draw_text_box(0, 106, 240, &FONT_S, s, C_TXT, 1);
+
+    draw_text_box(0, 124, 240, &FONT_S,
+                  set.sync_int ? "K2 SYNC  INTERNAL" : "K2 SYNC  AUTO", C_TXT, 1);
+
+    p = put(s, "K3 TEMPO  ");
+    put_u(p, set.tempo);
+    draw_text_box(0, 142, 240, &FONT_S, s, C_TXT, 1);
+
+    draw_text_box(0, 160, 240, &FONT_S,
+                  set.click ? "K4 CLICK  ON" : "K4 CLICK  OFF", C_TXT, 1);
+
+#if !BOARD_SMK37
+    p = put(s, "SEL VIBE LINK  ");
+    put(p, LINK_NAME[link_mode % 3u]);
+    draw_text_box(0, 178, 240, &FONT_S, s, C_TXT, 1);
+#endif
+    draw_text_box(0, 196, 240, &FONT_S, "REC = TAP   GLO = BACK", C_OFF, 1);
+}
+
+/* ---- MIDI polling while the LCD DMA is running */
+static uint32_t idle_ok;
+
+static void app_idle(void)
+{
+    if (idle_ok) midi_poll(1);
+}
 
 static void app_main(void)
 {
-    if (settings_load(&fa_set, sizeof fa_set) != 0 || fa_set.magic != FA_MAGIC ||
-        fa_set.preset >= FA_NP || fa_set.oct > 4 || fa_set.arp_rate > 15)
-        fa_settings_defaults();
-    fa_apply();
+    uint32_t prev = 0, k, t_change = 0, dirty = 0;
+    uint32_t lit_drawn = ~0u, note_drawn = ~0u, status_drawn = ~0u;
+    uint32_t midi_drawn = ~0u, page = 0, page_drawn = ~0u;
+    uint32_t controls_drawn = ~0u;
+    uint8_t held[27] = {0};
 
-    uint32_t held = 0, last_ui = 0, last_change = 0;
-    uint32_t arp_next = 0, arp_off = 0;
-    uint8_t keynote[27];
-    uint8_t arp_snd = 0, arp_last = 0, arp_pos = 0;
-    int need_save = 0;
+#if BOARD_SMK37
+    static const uint8_t WHITE[16] = {
+        0, 2, 4, 6, 7, 9, 11, 12, 14, 16, 18, 19, 21, 23, 24, 26
+    };
+    uint8_t pad_note[16] = {0}, ext_note[FM1_NKEY] = {0};
+    smk_pw_t wheel = {0};
+    smk_pad_events = 1;
+#endif
+
+    set_load();
+    midi_ch = set.ch;
+    clk_tempo = set.tempo;
+    clock_set_sync(set.sync_int);
+    click_on = set.click;
+    link_set(set.link);
+
+    draw_head();
 
     for (;;) {
+        uint32_t keys, down, up, rel, b, lit = 0, st;
+        int32_t oct = (int8_t)set.oct, e;
+        uint32_t base = (uint32_t)((int32_t)KEY0 + 12 * oct);
+
+        if (mirror_poll()) {
+            draw_head();
+            lit_drawn = note_drawn = status_drawn = midi_drawn = page_drawn = ~0u;
+            controls_drawn = ~0u;
+        }
+
+        if (backup_poll()) {
+            platform_poll();
+            continue;
+        }
+
         platform_poll();
-        uint32_t now = fm1_ms;
+        clock_poll();
 
-        /* keys */
-        uint32_t down = fm1_input_note_edges(), keys = fm1_in.notes;
-        for (int k = 0; k < 27; k++) {
-            uint32_t bit = 1u << k;
-            if (down & bit) {
-                int n = 53 + k + ((int)fa_set.oct - 2) * 12;
-                keynote[k] = (uint8_t)fa_clamp(n, 0, 127);
-                if (!fa_set.arp_on) fa_push(1, keynote[k], 100, (uint8_t)k);
-                held |= bit;
+        if (link_mode == 2u) {
+            int32_t o = oct;
+            if (link_control(&o)) {
+                draw_head();
+                lit_drawn = note_drawn = status_drawn = midi_drawn = page_drawn = ~0u;
+                controls_drawn = ~0u;
+                prev = fm1_in.notes;
             }
-            if ((held & bit) && !(keys & bit)) {
-                if (!fa_set.arp_on) fa_push(2, keynote[k], 0, (uint8_t)k);
-                held &= ~bit;
+            if (o != oct) {
+                set.oct = (uint8_t)o;
+                dirty = 1;
+                t_change = fm1_ms;
             }
+            set.link = link_mode;
+            midi_poll(0);
+            all_off();
+            continue;
         }
 
-        /* sparkle arpeggiator: held keys up, then an octave higher */
-        if (fa_set.arp_on && held) {
-            uint32_t iv = FA_ARP_MS[fa_set.arp_rate];
-            if ((int32_t)(now - arp_next) >= 0) {
-                if (arp_snd) fa_push(2, arp_last, 0, FA_ARP_SRC);
-                uint8_t list[27]; int cnt = 0;
-                for (int k = 0; k < 27; k++) if (held & (1u << k)) list[cnt++] = keynote[k];
-                if (arp_pos >= 2 * cnt) arp_pos = 0;
-                int n = (arp_pos < cnt) ? list[arp_pos] : list[arp_pos - cnt] + 12;
-                arp_pos++;
-                arp_last = (uint8_t)fa_clamp(n, 0, 127);
-                fa_push(1, arp_last, 100, FA_ARP_SRC);
-                arp_snd = 1; arp_next = now + iv; arp_off = now + ((iv * 3) >> 2);
-            } else if (arp_snd && (int32_t)(now - arp_off) >= 0) {
-                fa_push(2, arp_last, 0, FA_ARP_SRC); arp_snd = 0;
+        keys = fm1_in.notes;
+        down = keys & ~prev;
+        up = prev & ~keys;
+        prev = keys;
+
+        for (k = 0; k < 27u; k++) {
+#if BOARD_SMK37
+            uint32_t vel = fm1_in.key_vel[SMK_KEY_F3 + k];
+#else
+            uint32_t vel = 100;
+#endif
+            if (down >> k & 1u) {
+                held[k] = (uint8_t)(base + k);
+                key_note(1, held[k], vel);
             }
-        } else if (arp_snd) {
-            fa_push(2, arp_last, 0, FA_ARP_SRC); arp_snd = 0; arp_pos = 0;
-            arp_next = now;
-        } else if (!held) {
-            arp_pos = 0; arp_next = now;
+            if (up >> k & 1u)
+                key_note(0, held[k], 0);
         }
 
-        /* MIDI */
-        uint8_t st, d1, d2;
-        while (midi_get(&st, &d1, &d2)) {
-            uint8_t t = st & 0xF0;
-            if (t == 0x90 && d2) fa_push(1, d1, d2, (uint8_t)(64 + (d1 & 127)));
-            else if (t == 0x80 || t == 0x90) fa_push(2, d1, 0, (uint8_t)(64 + (d1 & 127)));
-            else if (t == 0xB0) {
-                int slot = -1;
-                if (d1 == 123 || d1 == 120) fa_push(3, 0, 0, 0);
-                else if (d1 == 1) fa_mw = d2;
-                else if (d1 == 74) slot = FA_P_BRI;
-                else if (d1 == 91) slot = FA_P_SPC;
-                else if (d1 == 93) slot = FA_P_CHO;
-                if (slot >= 0) {
-                    fa_set.p[fa_set.preset][slot] = d2; fa_cp[slot] = d2;
-                    fa_dirty |= (slot < FA_P_CHO) ? FA_D_BAR1 : FA_D_BAR2;
-                }
+#if BOARD_SMK37
+        while ((e = smk_extkey_take()) >= 0) {
+            uint32_t key = (uint32_t)e >> 8, vel = (uint32_t)e & 0x7Fu;
+            if (key >= FM1_NKEY) continue;
+            if (vel) {
+                ext_note[key] = (uint8_t)(base + key - SMK_KEY_F3);
+                key_note(1, ext_note[key], vel);
+            } else if (ext_note[key]) {
+                key_note(0, ext_note[key], 0);
+                ext_note[key] = 0;
             }
         }
 
-        /* buttons */
-        uint32_t rel, pr = fm1_input_edges(&rel);
-        if (pr & (1u << BTN_OCT_DOWN)) { if (fa_set.oct > 0) fa_set.oct--; fa_dirty |= FA_D_FOOT; need_save = 1; last_change = now; }
-        if (pr & (1u << BTN_OCT_UP))   { if (fa_set.oct < 4) fa_set.oct++; fa_dirty |= FA_D_FOOT; need_save = 1; last_change = now; }
-        if (pr & (1u << BTN_ARP)) {
-            fa_set.arp_on ^= 1;
-            if (!fa_set.arp_on) { fa_push(3, 0, 0, 0); held = 0; }
-            fa_dirty |= FA_D_FOOT; need_save = 1; last_change = now;
-        }
-        if (pr & (1u << BTN_HOME)) { fa_params_default(fa_set.preset); fa_apply(); fa_dirty = FA_D_ALL; need_save = 1; last_change = now; }
-        if (pr & (1u << BTN_SAVE)) { need_save = 1; last_change = now - 2000; }
-        fm1_led_key(BTN_ARP, fa_set.arp_on);
-
-        /* encoders */
-        int d = fm1_enc_take(ENC_PRESETS);
-        if (d) {
-            fa_set.preset = (uint8_t)((fa_set.preset + FA_NP + (d > 0 ? 1 : FA_NP - 1)) % FA_NP);
-            fa_apply(); fa_dirty = FA_D_ALL; need_save = 1; last_change = now;
-        }
-        static const uint8_t enc[4] = { ENC_KNOB1, ENC_KNOB2, ENC_KNOB3, ENC_KNOB4 };
-        for (int i = 0; i < 4; i++) {
-            d = fm1_enc_take(enc[i]);
-            if (d) {
-                fa_set.p[fa_set.preset][i] = (uint8_t)fa_clamp(fa_set.p[fa_set.preset][i] + d * 2, 0, 127);
-                fa_cp[i] = fa_set.p[fa_set.preset][i];
-                fa_dirty |= (i < 2) ? FA_D_BAR1 : FA_D_BAR2; need_save = 1; last_change = now;
+        while ((e = smk_pad_take()) >= 0) {
+            uint32_t pad = ((uint32_t)e >> 8) & 15u;
+            uint32_t vel = (uint32_t)e & 0x7Fu;
+            uint32_t w = pad < 8u ? pad + 8u : pad - 8u;
+            if (vel) {
+                pad_note[pad] = (uint8_t)(base + WHITE[w]);
+                key_note(1, pad_note[pad], vel);
+            } else if (pad_note[pad]) {
+                key_note(0, pad_note[pad], 0);
+                pad_note[pad] = 0;
             }
         }
-        d = fm1_enc_take(ENC_ALGORITHM);
-        if (d) {
-            fa_set.p[fa_set.preset][FA_P_RATIO] = (uint8_t)fa_clamp(fa_set.p[fa_set.preset][FA_P_RATIO] + (d > 0 ? 1 : -1), 0, 15);
-            fa_cp[FA_P_RATIO] = fa_set.p[fa_set.preset][FA_P_RATIO];
-            fa_dirty |= FA_D_FOOT; need_save = 1; last_change = now;
+
+        wheel_q12 = smk_pw_bend(&wheel, fm1_in.wheel[0], fm1_ms);
+#endif
+
+        b = fm1_input_edges(&rel);
+        link_buttons(b, rel);
+        link_master();
+
+        if (b & (1u << BTN_OCT_DOWN) && oct > -2) {
+            set.oct = (uint8_t)(oct - 1);
+            dirty = 1;
+            t_change = fm1_ms;
         }
-        d = fm1_enc_take(ENC_SELECT);
-        if (d) {
-            fa_set.arp_rate = (uint8_t)fa_clamp((int)fa_set.arp_rate + (d > 0 ? 1 : -1), 0, 15);
-            fa_dirty |= FA_D_FOOT; need_save = 1; last_change = now;
+        if (b & (1u << BTN_OCT_UP) && oct < 2) {
+            set.oct = (uint8_t)(oct + 1);
+            dirty = 1;
+            t_change = fm1_ms;
+        }
+        if (b & (1u << BTN_PLAY)) clock_toggle();
+        if (b & (1u << BTN_GLO)) page ^= 1u;
+        if (b & (1u << BTN_HOME)) page = 0;
+
+        if ((e = link_enc_take(ENC_PRESETS)) != 0) {
+            int32_t c = (int32_t)set.ch + e;
+            set.ch = (uint8_t)(c < 0 ? 0 : c > 16 ? 16 : c);
+            dirty = 1;
+            t_change = fm1_ms;
+            page_drawn = ~0u;
         }
 
-        if (fa_dirty && now - last_ui >= 30) { fa_draw(); last_ui = now; }
+        if (page == 0u) {
+            int32_t c;
+            uint32_t changed = 0;
 
-        if (need_save && now - last_change >= 2000 && fa_active == 0 && !held) {
-            settings_save(&fa_set, sizeof fa_set);
-            need_save = 0;
+            if ((e = link_enc_take(ENC_KNOB1)) != 0) {
+                c = (int32_t)tone + e;
+                tone = (uint8_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+                changed = 1;
+            }
+            if ((e = link_enc_take(ENC_KNOB2)) != 0) {
+                c = (int32_t)decay + e;
+                decay = (uint8_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+                changed = 1;
+            }
+            if ((e = link_enc_take(ENC_KNOB3)) != 0) {
+                c = (int32_t)vibrato + e;
+                vibrato = (uint8_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+                changed = 1;
+            }
+            if ((e = link_enc_take(ENC_KNOB4)) != 0) {
+                c = (int32_t)color + e;
+                color = (uint8_t)(c < 0 ? 0 : c > 3 ? 3 : c);
+                changed = 1;
+            }
+
+            if (changed) {
+                set.tone = tone;
+                set.decay = decay;
+                set.vibrato = vibrato;
+                set.color = color;
+                dirty = 1;
+                t_change = fm1_ms;
+                controls_drawn = ~0u;
+            }
+        }
+
+        if (page == 1u) {
+            int32_t c;
+            uint32_t chg = 0;
+
+            if ((e = link_enc_take(ENC_KNOB1)) != 0) {
+                c = (int32_t)set.ch + e;
+                set.ch = (uint8_t)(c < 0 ? 0 : c > 16 ? 16 : c);
+                chg = 1;
+            }
+            if ((e = link_enc_take(ENC_KNOB2)) != 0) {
+                set.sync_int = e > 0;
+                clock_set_sync(set.sync_int);
+                chg = 1;
+            }
+            if ((e = link_enc_take(ENC_KNOB3)) != 0) {
+                c = (int32_t)set.tempo + e;
+                set.tempo = (uint8_t)(c < 40 ? 40 : c > 240 ? 240 : c);
+                clk_tempo = set.tempo;
+                chg = 1;
+            }
+            if ((e = link_enc_take(ENC_KNOB4)) != 0) {
+                set.click = e > 0;
+                click_on = set.click;
+                chg = 1;
+            }
+            if (b & (1u << BTN_REC)) {
+                clock_tap();
+                set.tempo = (uint8_t)clk_tempo;
+                chg = 1;
+            }
+            if (b & (1u << BTN_SEL)) {
+                link_set(link_mode + 1u);
+                set.link = link_mode;
+                chg = 1;
+            }
+
+            if (chg) {
+                dirty = 1;
+                t_change = fm1_ms;
+                page_drawn = ~0u;
+            }
+            if (link_mode == 2u) {
+                all_off();
+                continue;
+            }
+        }
+
+        midi_ch = set.ch;
+        midi_poll(0);
+
+        oct = (int8_t)set.oct;
+        base = (uint32_t)((int32_t)KEY0 + 12 * oct);
+
+        for (k = 0; k < NV; k++) {
+            if (voice[k].gate && voice[k].note >= base && voice[k].note < base + 27u)
+                lit |= 1u << (voice[k].note - base);
+        }
+
+        for (k = 0; k < 27u; k++)
+            fm1_led_key(KEY_LED(k), lit >> k & 1u);
+
+        fm1_led_key(BTN_OCT_DOWN, oct < 0);
+        fm1_led_key(BTN_OCT_UP, oct > 0);
+        fm1_led_key(BTN_GLO, page == 1u);
+
+        {
+            static uint32_t beat_seen, beat_t;
+            if (clk_ui_beat != beat_seen) {
+                beat_seen = clk_ui_beat;
+                beat_t = fm1_ms;
+            }
+            fm1_led_key(BTN_PLAY, clk_run && fm1_ms - beat_t > 90u);
+        }
+
+#if BOARD_SMK37
+        for (k = 0; k < 16u; k++) {
+            uint32_t w = k < 8u ? k + 8u : k - 8u;
+            uint32_t on = lit >> WHITE[w] & 1u;
+            padled_set(k, on ? 90 : 4, on ? 60 : 2, on ? 128 : 8);
+        }
+        padled_flush();
+#endif
+
+        idle_ok = 1;
+
+        if (page != (page_drawn & 0xFFu) || page_drawn == ~0u) {
+            page_drawn = page;
+            if (page == 1u) {
+                draw_global();
+            } else {
+                lcd_fill(0, 82, 240, 130, C_BG);
+                lit_drawn = note_drawn = midi_drawn = ~0u;
+                controls_drawn = ~0u;
+            }
+        }
+
+        if (page == 0u) {
+            if (controls_drawn != ((uint32_t)tone | ((uint32_t)decay << 8) |
+                                   ((uint32_t)vibrato << 16) | ((uint32_t)color << 24))) {
+                controls_drawn = (uint32_t)tone | ((uint32_t)decay << 8) |
+                                 ((uint32_t)vibrato << 16) | ((uint32_t)color << 24);
+                draw_controls();
+            }
+            if (lit != lit_drawn) {
+                lit_drawn = lit;
+                draw_keys(lit);
+            }
+            if (last_note != note_drawn) {
+                note_drawn = last_note;
+                draw_note();
+            }
+            if ((st = midi_src | clock_bpm10() << 2 | (uint32_t)clk_ext() << 14 | clk_run << 15) != midi_drawn) {
+                midi_drawn = st;
+                draw_midi(midi_src, clock_bpm10(), (uint32_t)clk_ext(), clk_run);
+            }
+        }
+
+        if ((st = (uint32_t)(oct + 2) | (uint32_t)set.ch << 4) != status_drawn) {
+            status_drawn = st;
+            draw_status(oct, set.ch);
+        }
+
+        idle_ok = 0;
+
+        if (dirty && quiet() && !clk_run && fm1_ms - t_change > 2000u) {
+            set_check();
+            settings_save(&set, sizeof set);
+            dirty = 0;
         }
     }
 }
