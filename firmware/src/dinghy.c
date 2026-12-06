@@ -141,7 +141,7 @@ typedef struct {
     uint32_t age;
 } Voice;
 static Voice VOX[NV];
-static uint32_t v_clock, rng = 0x1234567u;
+static uint32_t v_clock, rk_noise = 0x1234567u;
 
 static uint32_t note_inc(int note)
 {
@@ -264,8 +264,8 @@ static void app_audio(int32_t *out, uint32_t n)
                 int32_t m2 = sin_q15(v->phM2);
                 int32_t s = sin_q15(v->phC + (uint32_t)m1 * (uint32_t)k1 + (uint32_t)m2 * (uint32_t)k2);
                 s += (sin_q15(v->phS) * subl) >> 15;
-                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-                s += (((int32_t)(rng >> 16) - 32768) * noil) >> 15;
+                rk_noise ^= rk_noise << 13; rk_noise ^= rk_noise >> 17; rk_noise ^= rk_noise << 5;
+                s += (((int32_t)(rk_noise >> 16) - 32768) * noil) >> 15;
 
                 int32_t d = (s * gain) >> 8;                      /* drive */
                 if (fx == FX_FOLD)       d = fold_q15(d);
