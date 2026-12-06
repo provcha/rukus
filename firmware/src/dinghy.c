@@ -1,30 +1,25 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* AZU-SYNTH 0.1 - a playful FM-1 instrument built on Dinghy.
- * Based on the original Dinghy firmware. Only this file is changed.
+/* AZU-SYNTH 0.2 - a playful FM-1 instrument built on Dinghy.
+ * Only this application file is changed; platform.c and the kit stay intact.
  *
- * Sound:
- *   4 voices, sine / triangle / square / saw waves
- *   simple per-voice low-pass tone control
- *   adjustable release, vibrato depth and waveform
+ * Keyboard-page encoders:
+ *   KNOB 1  WAVE     SINE / TRIANGLE / PULSE / SAW
+ *   KNOB 2  TONE     low-pass brightness, audible on every note
+ *   KNOB 3  VIB      internal 5.5 Hz vibrato, not dependent on a MIDI wheel
+ *   KNOB 4  TAIL     note release time
  *
- * Controls on the keyboard page:
- *   KNOB 1  TONE       low-pass brightness
- *   KNOB 2  DECAY      note release
- *   KNOB 3  VIBRATO    mod-wheel depth
- *   KNOB 4  WAVE       sine / triangle / square / saw
- *
- * System controls, MIDI, transport, backup and VIBE LINK are retained.
- *
- * Rules of the road (the chip has no FPU and no libgcc): integers only,
- * no float, no 64-bit division.
- * tests/host.c runs this file on a computer: the screen as a PNG, the sound as a WAV.
- * What platform.c and the kit offer: docs/API.md. The chip's rules: docs/RULES.md. */
+ * Four voices, MIDI, transport, clock, backup, mirror and VIBE LINK remain.
+ * The chip has no FPU and no libgcc: integers only, no float, no 64-bit division.
+ */
 #include <stdint.h>
 static void app_idle(void);
 static void clock_rt(uint32_t st);
 #define LCD_IDLE app_idle
 #define MIDI_RT_HOOK(st) clock_rt(st)
 #define LCD_MIRROR 1
+#ifndef APP_NAME
+#define APP_NAME "AZU-SYNTH"
+#endif
 #include "platform.c"
 #if BOARD_SMK37
 #include "smk_wheel.h"
@@ -45,11 +40,11 @@ static volatile int32_t wheel_q12;
 static volatile uint32_t click_on;
 static uint32_t click_left, click_wait, click_inc, click_ph, vib_ph;
 
-/* Parameters are also stored in flash in the settings structure below. */
-static volatile uint8_t tone = 220;       /* 0 = darker, 255 = brighter */
-static volatile uint8_t decay = 90;       /* 0 = short release, 255 = long release */
-static volatile uint8_t vibrato = 96;     /* depth applied to MIDI mod wheel */
-static volatile uint8_t color = 0;        /* 0 sine, 1 triangle, 2 square, 3 saw */
+/* Parameters are stored in flash too. All four have an audible job on FM-1. */
+static volatile uint8_t wave = 0;         /* 0 sine, 1 triangle, 2 pulse, 3 saw */
+static volatile uint8_t tone = 96;        /* 0 dark -> 127 bright */
+static volatile uint8_t vibrato = 0;      /* 0 off -> 127 about half a semitone */
+static volatile uint8_t release = 96;     /* 0 short -> 127 long tail */
 
 static int32_t sine(uint32_t ph)
 {
@@ -72,7 +67,7 @@ static int32_t wave_sample(uint32_t ph, uint32_t shape)
         return x < 32768u
             ? -32767 + (int32_t)(x * 2u)
             : 98303 - (int32_t)(x * 2u);
-    case 2:                         /* square */
+    case 2:                         /* pulse / square */
         return (ph & 0x80000000u) ? -32767 : 32767;
     default:                        /* saw */
         return (int32_t)(ph >> 16) - 32768;
@@ -100,14 +95,27 @@ static void all_off(void);
 
 static void app_audio(int32_t *out, uint32_t n)
 {
-    uint32_t v, i, scale;
+    uint32_t v, i, scale, tone_q8, release_q15, vib_depth;
     int32_t pitch, vol;
+
     clock_audio(n);
     pitch = bend_q12() + wheel_q12;
-    vib_ph += 137130000u;
-    pitch += ((((sine(vib_ph) * (int32_t)midi_mod) >> 11) * (int32_t)vibrato) >> 8);
+
+    /* The vibrato is generated here, so it works from the FM-1 keys alone.
+     * An incoming MIDI mod wheel can increase it, but is not required. */
+    vib_ph += 137130000u;                  /* about 5.5 Hz at 256-frame audio blocks */
+    vib_depth = (uint32_t)vibrato + (uint32_t)midi_mod;
+    if (vib_depth > 127u) vib_depth = 127u;
+    pitch += (sine(vib_ph) * (int32_t)vib_depth) >> 11;
+
     scale = pitch_q16(pitch);
     vol = midi_vol_q15();
+
+    /* Q8 one-pole filter coefficient: 4/256 (dark) to 254/256 (bright). */
+    tone_q8 = 4u + (((uint32_t)tone * 250u) >> 7);
+
+    /* Exponential release: roughly a few milliseconds through a few seconds. */
+    release_q15 = 2u + ((((127u - (uint32_t)release) * (127u - (uint32_t)release)) * 1200u) >> 14);
 
     for (v = 0; v < NV; v++) {
         uint32_t ph = voice[v].ph;
@@ -121,25 +129,27 @@ static void app_audio(int32_t *out, uint32_t n)
         }
 
         for (i = 0; i < n; i++) {
-            int32_t s;
+            int32_t sample;
+
             if (amp < g) {
-                amp += 48;
+                amp += 48;                 /* about 4 ms attack */
                 if (amp > g) amp = g;
             } else if (amp > g) {
-                int32_t release = 2 + ((int32_t)decay * 28 >> 8);
-                amp -= release;
+                int32_t drop = (amp * (int32_t)release_q15) >> 15;
+                if (drop < 1) drop = 1;
+                amp -= drop;
                 if (amp < g) amp = g;
             }
 
             ph += step;
-            s = (wave_sample(ph, color) * amp) >> 15;
+            sample = (wave_sample(ph, wave) * amp) >> 15;
 
-            /* One-pole low-pass: tone controls how quickly it follows the source. */
-            filt += ((s - filt) * (8 + ((int32_t)tone * 247 >> 8))) >> 8;
-            s = (filt * vol) >> 15;
+            /* Brightness is an actual per-voice low-pass, not just a display value. */
+            filt += ((sample - filt) * (int32_t)tone_q8) >> 8;
+            sample = (filt * vol) >> 15;
 
-            out[2u * i] += s;
-            out[2u * i + 1u] += s;
+            out[2u * i] += sample;
+            out[2u * i + 1u] += sample;
         }
 
         voice[v].ph = ph;
@@ -148,19 +158,18 @@ static void app_audio(int32_t *out, uint32_t n)
     }
 
     for (i = 0; i < n && click_left; i++) {
-        int32_t s;
+        int32_t sample;
         if (click_wait) {
             click_wait--;
             continue;
         }
         click_ph += click_inc;
-        s = sine(click_ph) * (int32_t)click_left / 1060;
-        out[2u * i] += s;
-        out[2u * i + 1u] += s;
+        sample = sine(click_ph) * (int32_t)click_left / 1060;
+        out[2u * i] += sample;
+        out[2u * i + 1u] += sample;
         click_left--;
     }
 }
-
 /* ---- notes */
 static const uint32_t INC_C9[12] = {
     815363807u, 863847862u, 915214929u, 969636441u,
@@ -187,7 +196,7 @@ static void play(uint32_t note, uint32_t vel)
     voice[pick].note = (uint8_t)note;
     voice[pick].age = ++ages;
     voice[pick].inc = INC_C9[note % 12u] >> (10u - note / 12u);
-    voice[pick].gate = (int32_t)(vel * 90u);
+    voice[pick].gate = (int32_t)(vel * 64u);
     last_note = note;
 }
 
@@ -220,11 +229,11 @@ static int quiet(void)
 #include "kit_backup.h"
 
 /* ---- persistent settings */
-#define SET_VER 3u
+#define SET_VER 4u
 static struct {
     uint8_t oct, ch, ver, sync_int, tempo, click, link, pad;
-    uint8_t tone, decay, vibrato, color;
-} set = {0, 0, SET_VER, 0, 120, 0, 0, 0, 220, 90, 96, 0};
+    uint8_t tone, release, vibrato, wave;
+} set = {0, 0, SET_VER, 0, 120, 0, 0, 0, 96, 96, 0, 0};
 
 static void set_check(void)
 {
@@ -234,18 +243,24 @@ static void set_check(void)
     set.sync_int &= 1u;
     set.click &= 1u;
     if (set.link > 1u) set.link = 0;
-    if (set.color > 3u) set.color = 0;
+    if (set.tone > 127u) set.tone = 127u;
+    if (set.release > 127u) set.release = 96u;
+    if (set.vibrato > 127u) set.vibrato = 127u;
+    if (set.wave > 3u) set.wave = 0;
 }
 
 static void set_load(void)
 {
-    if (settings_load(&set, sizeof set) || set.ver != SET_VER) {
+    if (settings_load(&set, sizeof set)) {
         struct { uint8_t oct, ch; } old;
         uint8_t oct = 0, ch = 0;
+
+        /* The first public Dinghy settings record was only octave + channel. */
         if (!settings_load(&old, sizeof old)) {
             oct = old.oct;
             ch = old.ch;
         }
+
         set.oct = oct;
         set.ch = ch;
         set.ver = SET_VER;
@@ -253,17 +268,31 @@ static void set_load(void)
         set.tempo = 120;
         set.click = 0;
         set.link = 0;
-        set.tone = 220;
-        set.decay = 90;
-        set.vibrato = 96;
-        set.color = 0;
+        set.tone = 96;
+        set.release = 96;
+        set.vibrato = 0;
+        set.wave = 0;
+    } else if (set.ver == 3u) {
+        /* Upgrade the previous AZU-SYNTH draft without losing its global settings.
+         * v3 tone/decay were 0..255; v4 controls are 0..127. */
+        set.tone = (uint8_t)(set.tone >> 1);
+        set.release = (uint8_t)(127u - (set.release >> 1));
+        set.vibrato = 0;                    /* v3 vibrato needed a MIDI mod wheel */
+        if (set.wave > 3u) set.wave = 0;
+        set.ver = SET_VER;
+    } else if (set.ver != SET_VER) {
+        set.ver = SET_VER;
+        set.tone = 96;
+        set.release = 96;
+        set.vibrato = 0;
+        set.wave = 0;
     }
 
     set_check();
     tone = set.tone;
-    decay = set.decay;
+    release = set.release;
     vibrato = set.vibrato;
-    color = set.color;
+    wave = set.wave;
 }
 
 /* ---- screen */
@@ -273,6 +302,8 @@ static void set_load(void)
 #define C_OFF RGB(155, 190, 178)
 #define C_TXT RGB(255, 244, 218)
 #define C_DARK RGB(34, 57, 55)
+#define C_PANEL RGB(61, 95, 88)
+#define C_BAR RGB(255, 209, 135)
 #define KEY0 53u
 
 static int black(uint32_t note)
@@ -308,29 +339,50 @@ static char *put_bpm(char *p, uint32_t bpm10)
     return put(p, " BPM");
 }
 
-static const char *const WAVE_NAME[4] = {"SINE", "TRI", "SQUARE", "SAW"};
+static const char *const WAVE_NAME[4] = {"SINE", "TRI", "PULSE", "SAW"};
 
 static void draw_head(void)
 {
     lcd_fill(0, 0, 240, 240, C_BG);
-    lcd_fill(8, 8, 224, 2, C_ACC);
-    draw_text_box(0, 18, 240, &FONT_L, "AZU-SYNTH", C_TXT, 1);
-    draw_text_box(0, 52, 240, &FONT_S, "schoolyard sound lab", C_ACC, 1);
-    lcd_fill(8, 70, 224, 1, C_OFF);
+    cv_begin(240, 64, C_BG);
+    cv_line(8, 58, 232, 58, C_ACC);
+    /* Small chalk-like stars in the corners. */
+    cv_line(13, 7, 13, 23, C_ACC);
+    cv_line(5, 15, 21, 15, C_ACC);
+    cv_line(220, 7, 220, 23, C_BAR);
+    cv_line(212, 15, 228, 15, C_BAR);
+    cv_blit(0, 0);
+    draw_text_box(0, 12, 240, &FONT_L, "AZU-SYNTH", C_TXT, 1);
+    draw_text_box(0, 43, 240, &FONT_S, "AFTER SCHOOL SOUND LAB", C_ACC, 1);
 }
 
 static void draw_controls(void)
 {
-    char s[40], *p = s;
-    p = put(p, "TONE ");
-    p = put_u(p, tone);
-    p = put(p, "  DEC ");
-    p = put_u(p, decay);
-    p = put(p, "  VIB ");
-    p = put_u(p, vibrato);
-    p = put(p, "  ");
-    put(p, WAVE_NAME[color & 3u]);
-    draw_text_box(0, 74, 240, &FONT_S, s, C_TXT, 1);
+    static const char *const LABEL[4] = {"WAVE", "TONE", "VIB", "TAIL"};
+    char value[8];
+    uint32_t i, bar, val;
+
+    cv_begin(240, 48, C_BG);
+    for (i = 0; i < 4u; i++) {
+        int32_t x = 6 + (int32_t)i * 59;
+        cv_rect(x, 0, 55, 47, C_PANEL);
+        cv_text(x + 4, 1, &FONT_S, LABEL[i], C_TXT);
+
+        if (i == 0u) {
+            cv_text(x + 4, 17, &FONT_S, WAVE_NAME[wave & 3u], C_BAR);
+            bar = 12u * ((uint32_t)wave + 1u);
+        } else {
+            val = i == 1u ? tone : i == 2u ? vibrato : release;
+            value[0] = 0;
+            put_u(value, val);
+            cv_text(x + 4, 17, &FONT_S, value, C_BAR);
+            bar = (val * 48u) / 127u;
+        }
+
+        cv_rect(x + 4, 38, 47, 4, C_DARK);
+        if (bar) cv_rect(x + 4, 38, (int32_t)bar, 4, C_ACC);
+    }
+    cv_blit(0, 66);
 }
 
 static void draw_note(void)
@@ -344,7 +396,7 @@ static void draw_note(void)
         if (last_note >= 12u)
             *p++ = (char)('0' + last_note / 12u - 1u), *p = 0;
     }
-    draw_text_box(0, 92, 240, &FONT_L, s, C_TXT, 1);
+    draw_text_box(0, 114, 240, &FONT_L, s, C_TXT, 1);
 }
 
 static void draw_keys(uint32_t lit)
@@ -368,7 +420,7 @@ static void draw_keys(uint32_t lit)
             w++;
     }
 
-    cv_blit(0, 146);
+    cv_blit(0, 162);
 }
 
 static void draw_status(int32_t oct, uint32_t ch)
@@ -383,7 +435,7 @@ static void draw_status(int32_t oct, uint32_t ch)
     } else {
         put(p, "OMNI");
     }
-    draw_text_box(0, 212, 240, &FONT_S, s, C_OFF, 1);
+    draw_text_box(0, 220, 240, &FONT_S, s, C_OFF, 1);
 }
 
 static void draw_midi(uint32_t src, uint32_t bpm10, uint32_t ext, uint32_t run)
@@ -391,36 +443,36 @@ static void draw_midi(uint32_t src, uint32_t bpm10, uint32_t ext, uint32_t run)
     char s[40], *p = s;
     *p = 0;
     if (src) p = put(p, src == 2u ? "TRS IN  " : "USB IN  ");
-    p = put(p, ext ? "SYNC " : run ? "PLAY " : "");
+    p = put(p, ext ? "SYNC " : run ? "PLAY " : "READY ");
     put_bpm(p, ext ? (bpm10 + 5u) / 10u * 10u : bpm10);
-    draw_text_box(0, 128, 240, &FONT_S, s, run ? C_TXT : C_OFF, 1);
+    draw_text_box(0, 146, 240, &FONT_S, s, run ? C_TXT : C_OFF, 1);
 }
 
 static void draw_global(void)
 {
     char s[40], *p;
-    lcd_fill(0, 82, 240, 130, C_BG);
-    draw_text_box(0, 82, 240, &FONT_S, "GLOBAL", C_ACC, 1);
+    lcd_fill(0, 66, 240, 154, C_BG);
+    draw_text_box(0, 70, 240, &FONT_S, "GLOBAL SETTINGS", C_ACC, 1);
 
     p = put(s, "K1 MIDI CH   ");
     if (set.ch) put_u(p, set.ch);
     else put(p, "OMNI");
-    draw_text_box(0, 106, 240, &FONT_S, s, C_TXT, 1);
+    draw_text_box(0, 94, 240, &FONT_S, s, C_TXT, 1);
 
-    draw_text_box(0, 124, 240, &FONT_S,
+    draw_text_box(0, 114, 240, &FONT_S,
                   set.sync_int ? "K2 SYNC  INTERNAL" : "K2 SYNC  AUTO", C_TXT, 1);
 
     p = put(s, "K3 TEMPO  ");
     put_u(p, set.tempo);
-    draw_text_box(0, 142, 240, &FONT_S, s, C_TXT, 1);
+    draw_text_box(0, 134, 240, &FONT_S, s, C_TXT, 1);
 
-    draw_text_box(0, 160, 240, &FONT_S,
+    draw_text_box(0, 154, 240, &FONT_S,
                   set.click ? "K4 CLICK  ON" : "K4 CLICK  OFF", C_TXT, 1);
 
 #if !BOARD_SMK37
     p = put(s, "SEL VIBE LINK  ");
     put(p, LINK_NAME[link_mode % 3u]);
-    draw_text_box(0, 178, 240, &FONT_S, s, C_TXT, 1);
+    draw_text_box(0, 174, 240, &FONT_S, s, C_TXT, 1);
 #endif
     draw_text_box(0, 196, 240, &FONT_S, "REC = TAP   GLO = BACK", C_OFF, 1);
 }
@@ -575,32 +627,37 @@ static void app_main(void)
             int32_t c;
             uint32_t changed = 0;
 
+            /* K1: step through oscillator shapes, including backwards. */
             if ((e = link_enc_take(ENC_KNOB1)) != 0) {
-                c = (int32_t)tone + e;
-                tone = (uint8_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+                c = ((int32_t)wave + e) % 4;
+                if (c < 0) c += 4;
+                wave = (uint8_t)c;
                 changed = 1;
             }
+            /* K2: filter brightness. */
             if ((e = link_enc_take(ENC_KNOB2)) != 0) {
-                c = (int32_t)decay + e;
-                decay = (uint8_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+                c = (int32_t)tone + e;
+                tone = (uint8_t)(c < 0 ? 0 : c > 127 ? 127 : c);
                 changed = 1;
             }
+            /* K3: internal vibrato depth; it works without an external wheel. */
             if ((e = link_enc_take(ENC_KNOB3)) != 0) {
                 c = (int32_t)vibrato + e;
-                vibrato = (uint8_t)(c < 0 ? 0 : c > 255 ? 255 : c);
+                vibrato = (uint8_t)(c < 0 ? 0 : c > 127 ? 127 : c);
                 changed = 1;
             }
+            /* K4: release tail from a short pluck to a long lingering note. */
             if ((e = link_enc_take(ENC_KNOB4)) != 0) {
-                c = (int32_t)color + e;
-                color = (uint8_t)(c < 0 ? 0 : c > 3 ? 3 : c);
+                c = (int32_t)release + e;
+                release = (uint8_t)(c < 0 ? 0 : c > 127 ? 127 : c);
                 changed = 1;
             }
 
             if (changed) {
+                set.wave = wave;
                 set.tone = tone;
-                set.decay = decay;
                 set.vibrato = vibrato;
-                set.color = color;
+                set.release = release;
                 dirty = 1;
                 t_change = fm1_ms;
                 controls_drawn = ~0u;
@@ -697,17 +754,17 @@ static void app_main(void)
             if (page == 1u) {
                 draw_global();
             } else {
-                lcd_fill(0, 82, 240, 130, C_BG);
+                lcd_fill(0, 66, 240, 154, C_BG);
                 lit_drawn = note_drawn = midi_drawn = ~0u;
                 controls_drawn = ~0u;
             }
         }
 
         if (page == 0u) {
-            if (controls_drawn != ((uint32_t)tone | ((uint32_t)decay << 8) |
-                                   ((uint32_t)vibrato << 16) | ((uint32_t)color << 24))) {
-                controls_drawn = (uint32_t)tone | ((uint32_t)decay << 8) |
-                                 ((uint32_t)vibrato << 16) | ((uint32_t)color << 24);
+            if (controls_drawn != ((uint32_t)wave | ((uint32_t)tone << 8) |
+                                   ((uint32_t)vibrato << 16) | ((uint32_t)release << 24))) {
+                controls_drawn = (uint32_t)wave | ((uint32_t)tone << 8) |
+                                 ((uint32_t)vibrato << 16) | ((uint32_t)release << 24);
                 draw_controls();
             }
             if (lit != lit_drawn) {
