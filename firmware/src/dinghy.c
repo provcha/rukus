@@ -108,6 +108,7 @@ typedef struct {
 } AzSettings;
 #define AZ_MAGIC 0x485A4D31u                        /* "HZM1" */
 static AzSettings az_set;
+static volatile uint8_t az_pat[4][16];            /* live patterns, read by the audio interrupt */
 
 static const uint8_t AZ_PAT0[4][16] = {
     { 60,64,67,64, 69,67,64,62, 60,64,67,72, 71,67,64,60 },
@@ -124,7 +125,15 @@ static void az_params_default(int i)
 }
 static void az_pattern_default(int s)
 {
-    for (int i = 0; i < 16; i++) az_set.pat[s][i] = AZ_PAT0[s][i];
+    for (int i = 0; i < 16; i++) az_pat[s][i] = AZ_PAT0[s][i];
+}
+static void az_pat_to_set(void)
+{
+    for (int s = 0; s < 4; s++) for (int i = 0; i < 16; i++) az_set.pat[s][i] = az_pat[s][i];
+}
+static void az_set_to_pat(void)
+{
+    for (int s = 0; s < 4; s++) for (int i = 0; i < 16; i++) az_pat[s][i] = az_set.pat[s][i];
 }
 static void az_defaults(void)
 {
@@ -233,7 +242,7 @@ static void az_fire(void)
     uint8_t st = (uint8_t)az_next;
     az_step = st; az_step_n++;
     int32_t dur = AZ_STEP[az_bpm < 140 ? az_bpm : 139];
-    uint8_t v = ((volatile uint8_t *)az_set.pat[az_slot & 3])[st];
+    uint8_t v = az_pat[az_slot & 3][st];
     int note = v & 0x7F, tw = az_twist, rest = 0;
     if (note) {
         note += ((int)az_oct - 2) * 12;
@@ -572,7 +581,7 @@ static uint16_t az_sky(int y)
 
 /* animation state (main loop only) */
 static uint32_t az_tick_n, az_now;
-static uint8_t  az_bounce, az_asleep, az_page_dirty;
+static uint8_t  az_bounce, az_asleep;
 static uint32_t az_blink_until, az_next_blink, az_shock_until, az_boing_until, az_last_in;
 static char     az_bubble[28];
 static uint32_t az_bubble_until;
@@ -793,7 +802,7 @@ static void az_seq_panel(int pn, int cursor, int rec)
     int cur_step = az_seq_on ? az_step : -1;
     for (int c = 0; c < 4; c++) {
         int idx = pn * 4 + c, x = 8 + c * 38;
-        uint8_t v = az_set.pat[az_set.slot & 3][idx];
+        uint8_t v = az_pat[az_set.slot & 3][idx];
         int on = (idx == cur_step);
         az_r(x, 22, 35, 32, on ? C_YELLOW : RGB(238, 236, 224));
         if (rec && idx == cursor) { az_r(x, 22, 35, 2, C_RED); az_r(x, 52, 35, 2, C_RED); az_r(x, 22, 2, 32, C_RED); az_r(x + 33, 22, 2, 32, C_RED); }
@@ -857,7 +866,7 @@ static void az_wake(void)
 static void az_write_step(uint8_t value)
 {
     uint8_t idx = az_seq_on ? (uint8_t)(az_step & 15) : (uint8_t)(az_cursor & 15);
-    ((volatile uint8_t *)az_set.pat[az_set.slot & 3])[idx] = value;
+    az_pat[az_set.slot & 3][idx] = value;
     if (!az_seq_on) az_cursor = (uint8_t)((az_cursor + 1) & 15);
     az_dirty |= 15; az_touch();
 }
@@ -987,6 +996,7 @@ static void app_main(void)
     if (settings_load(&az_set, sizeof az_set) != 0 || az_set.magic != AZ_MAGIC ||
         az_set.preset >= AZ_NP || az_set.oct > 4 || az_set.bpm > 139 || az_set.beat > 7)
         az_defaults();
+    else az_set_to_pat();
     az_apply(); az_sync_seq();
     for (int i = 0; i < 8; i++) { az_px[i] = (int16_t)(i * 19); az_py[i] = (int16_t)(i * 7); }
     az_now = fm1_ms; az_last_in = az_now; az_next_blink = az_now + 1500;
@@ -1015,6 +1025,7 @@ static void app_main(void)
             platform_poll(); az_input();
         }
         if (az_need_save && az_now - az_last_change >= 2000 && az_active == 0 && !az_held && !az_seq_on) {
+            az_pat_to_set();
             settings_save(&az_set, sizeof az_set);
             az_need_save = 0;
         }
